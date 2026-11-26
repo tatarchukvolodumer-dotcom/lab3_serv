@@ -1,9 +1,38 @@
 services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: lab3-postgres
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-lab3_db}
+      POSTGRES_USER: ${POSTGRES_USER:-lab3_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lab3_pass}
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-lab3_user} -d ${POSTGRES_DB:-lab3_db}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
   app:
     build: .
     container_name: lab2-expense-service
     ports:
       - "8080:8080"
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-lab3_user}:${POSTGRES_PASSWORD:-lab3_pass}@postgres:5432/${POSTGRES_DB:-lab3_db}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB:-lab3_db}
+      POSTGRES_USER: ${POSTGRES_USER:-lab3_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-lab3_pass}
+    depends_on:
+      postgres:
+        condition: service_healthy
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8080/healthz/live')"]
@@ -11,3 +40,6 @@ services:
       timeout: 5s
       retries: 3
       start_period: 5s
+
+volumes:
+  pgdata:

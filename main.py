@@ -3,9 +3,23 @@ from datetime import UTC, datetime
 
 from flask import Flask, jsonify, request
 from flask_migrate import Migrate
+from marshmallow import ValidationError
 from sqlalchemy import text
+from sqlalchemy.exc import SQLAlchemyError
 
 from models import Account, Category, Record, User, db
+from schemas import (
+    CategoryCreateSchema,
+    CreateCategoryDTO,
+    CreateRecordDTO,
+    CreateUserDTO,
+    DepositAccountDTO,
+    DepositSchema,
+    RecordCreateSchema,
+    RecordFilterDTO,
+    RecordFilterSchema,
+    UserCreateSchema,
+)
 
 DEFAULT_DATABASE_URL = (
     "postgresql+psycopg://lab3_user:lab3_pass@localhost:5432/lab3_db"
@@ -21,8 +35,30 @@ def create_app() -> Flask:
     db.init_app(app)
     Migrate(app, db)
 
-    def error_response(error_code: str, message: str, status_code: int):
-        return jsonify({"error": error_code, "message": message}), status_code
+    user_create_schema = UserCreateSchema()
+    category_create_schema = CategoryCreateSchema()
+    deposit_schema = DepositSchema()
+    record_create_schema = RecordCreateSchema()
+    record_filter_schema = RecordFilterSchema()
+
+    def error_response(
+        error_code: str,
+        message: str,
+        status_code: int,
+        details: dict | None = None,
+    ):
+        payload = {"error": error_code, "message": message}
+        if details is not None:
+            payload["details"] = details
+        return jsonify(payload), status_code
+
+    def parse_json_body():
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return None, error_response(
+                "invalid_request", "Request body must be a JSON object", 400
+            )
+        return data, None
 
     # --- Healthcheck API ---
 
@@ -37,7 +73,7 @@ def create_app() -> Flask:
     def readiness_check():
         try:
             db.session.execute(text("SELECT 1"))
-        except Exception as exc:
+        except SQLAlchemyError as exc:
             return jsonify({
                 "status": "not_ready",
                 "database": "postgres",
@@ -69,11 +105,18 @@ def create_app() -> Flask:
 
     @app.route("/user", methods=["POST"])
     def create_user():
-        data = request.get_json(silent=True)
-        if not data or not isinstance(data.get("name"), str) or not data["name"].strip():
-            return error_response("invalid_request", "Field 'name' is required", 400)
+        raw_data, body_err = parse_json_body()
+        if body_err:
+            return body_err
 
-        user = User(name=data["name"].strip())
+        try:
+            dto: CreateUserDTO = user_create_schema.load(raw_data)
+        except ValidationError as err:
+            return error_response(
+                "validation_error", "Invalid user payload", 400, err.messages
+            )
+
+        user = User(name=dto.name)
         user.account = Account(balance=0.0)
         db.session.add(user)
         db.session.commit()
@@ -105,49 +148,38 @@ def create_app() -> Flask:
     @app.route("/account/deposit", methods=["POST"])
     @app.route("/user/<int:user_id>/deposit", methods=["POST"])
     def deposit_account(user_id: int | None = None):
-        data = request.get_json(silent=True)
-        if not data:
-            return error_response("invalid_request", "Request body must be JSON", 400)
+        raw_data, body_err = parse_json_body()
+        if body_err:
+            return body_err
 
-        target_user_id = user_id if user_id is not None else data.get("user_id")
-        amount = data.get("amount")
-
-        if target_user_id is None or amount is None:
-            return error_response(
-                "invalid_request",
-                "Fields 'user_id' and 'amount' are required",
-                400,
-            )
-
-        if not isinstance(target_user_id, int) or isinstance(target_user_id, bool):
-            return error_response(
-                "invalid_request", "'user_id' must be an integer", 400
-            )
+        payload = dict(raw_data)
+        if user_id is not None:
+            payload["user_id"] = user_id
 
         try:
-            parsed_amount = round(float(amount), 2)
-        except (TypeError, ValueError):
+            dto: DepositAccountDTO = deposit_schema.load(payload)
+        except ValidationError as err:
             return error_response(
-                "invalid_request", "'amount' must be a valid number", 400
+                "validation_error", "Invalid deposit payload", 400, err.messages
             )
 
-        if parsed_amount <= 0:
-            return error_response(
-                "invalid_request", "'amount' must be greater than 0", 400
-            )
-
-        user = db.session.get(User, target_user_id)
+        user = db.session.get(User, dto.user_id)
         if not user:
             return error_response(
-                "not_found", f"User with id {target_user_id} not found", 404
+                "not_found", f"User with id {dto.user_id} not found", 404
             )
 
-        if not user.account:
-            user.account = Account(balance=0.0)
+        account = (
+            Account.query.filter_by(user_id=dto.user_id).with_for_update().first()
+        )
+        if not account:
+            account = Account(user_id=dto.user_id, balance=0.0)
+            db.session.add(account)
+            db.session.flush()
 
-        user.account.balance = round(user.account.balance + parsed_amount, 2)
+        account.balance = round(account.balance + dto.amount, 2)
         db.session.commit()
-        return jsonify(user.account.to_dict()), 200
+        return jsonify(account.to_dict()), 200
 
     # --- Category Endpoints ---
 
@@ -158,11 +190,18 @@ def create_app() -> Flask:
 
     @app.route("/category", methods=["POST"])
     def create_category():
-        data = request.get_json(silent=True)
-        if not data or not isinstance(data.get("name"), str) or not data["name"].strip():
-            return error_response("invalid_request", "Field 'name' is required", 400)
+        raw_data, body_err = parse_json_body()
+        if body_err:
+            return body_err
 
-        category = Category(name=data["name"].strip())
+        try:
+            dto: CreateCategoryDTO = category_create_schema.load(raw_data)
+        except ValidationError as err:
+            return error_response(
+                "validation_error", "Invalid category payload", 400, err.messages
+            )
+
+        category = Category(name=dto.name)
         db.session.add(category)
         db.session.commit()
         return jsonify(category.to_dict()), 201
@@ -182,74 +221,52 @@ def create_app() -> Flask:
 
     @app.route("/record", methods=["POST"])
     def create_record():
-        data = request.get_json(silent=True)
-        if not data:
-            return error_response("invalid_request", "Request body must be JSON", 400)
-
-        user_id = data.get("user_id")
-        category_id = data.get("category_id")
-        amount = data.get("amount")
-
-        if user_id is None or category_id is None or amount is None:
-            return error_response(
-                "invalid_request",
-                "Fields 'user_id', 'category_id', and 'amount' are required",
-                400,
-            )
-
-        if not isinstance(user_id, int) or isinstance(user_id, bool):
-            return error_response(
-                "invalid_request", "'user_id' must be an integer", 400
-            )
-        if not isinstance(category_id, int) or isinstance(category_id, bool):
-            return error_response(
-                "invalid_request", "'category_id' must be an integer", 400
-            )
+        raw_data, body_err = parse_json_body()
+        if body_err:
+            return body_err
 
         try:
-            parsed_amount = round(float(amount), 2)
-        except (TypeError, ValueError):
+            dto: CreateRecordDTO = record_create_schema.load(raw_data)
+        except ValidationError as err:
             return error_response(
-                "invalid_request", "'amount' must be a valid number", 400
+                "validation_error", "Invalid record payload", 400, err.messages
             )
 
-        if parsed_amount <= 0:
-            return error_response(
-                "invalid_request", "'amount' must be greater than 0", 400
-            )
-
-        user = db.session.get(User, user_id)
+        user = db.session.get(User, dto.user_id)
         if not user:
             return error_response(
-                "not_found", f"User with id {user_id} not found", 404
+                "not_found", f"User with id {dto.user_id} not found", 404
             )
 
-        category = db.session.get(Category, category_id)
+        category = db.session.get(Category, dto.category_id)
         if not category:
             return error_response(
-                "not_found", f"Category with id {category_id} not found", 404
+                "not_found", f"Category with id {dto.category_id} not found", 404
             )
 
-        account = user.account
-        if not account or round(account.balance, 2) < parsed_amount:
+        account = (
+            Account.query.filter_by(user_id=dto.user_id).with_for_update().first()
+        )
+        if not account or round(account.balance, 2) < dto.amount:
+            db.session.rollback()
             return error_response(
                 "insufficient_funds",
                 "Insufficient account balance to create record",
                 400,
             )
 
-        account.balance = round(account.balance - parsed_amount, 2)
+        account.balance = round(account.balance - dto.amount, 2)
         record = Record(
-            user_id=user_id,
-            category_id=category_id,
-            amount=parsed_amount,
+            user_id=dto.user_id,
+            category_id=dto.category_id,
+            amount=dto.amount,
         )
         db.session.add(record)
         db.session.commit()
 
-        payload = record.to_dict()
-        payload["remaining_balance"] = account.balance
-        return jsonify(payload), 201
+        response_payload = record.to_dict()
+        response_payload["remaining_balance"] = account.balance
+        return jsonify(response_payload), 201
 
     @app.route("/record/<int:record_id>", methods=["GET"])
     def get_record(record_id: int):
@@ -273,22 +290,24 @@ def create_app() -> Flask:
 
     @app.route("/record", methods=["GET"])
     def get_records():
-        user_id = request.args.get("user_id", type=int)
-        category_id = request.args.get("category_id", type=int)
+        raw_params = {}
+        if "user_id" in request.args:
+            raw_params["user_id"] = request.args.get("user_id")
+        if "category_id" in request.args:
+            raw_params["category_id"] = request.args.get("category_id")
 
-        if user_id is None and category_id is None:
+        try:
+            dto: RecordFilterDTO = record_filter_schema.load(raw_params)
+        except ValidationError as err:
             return error_response(
-                "invalid_request",
-                "At least one query parameter ('user_id' or 'category_id') "
-                "is required for filtration",
-                400,
+                "validation_error", "Invalid query parameters", 400, err.messages
             )
 
         query = Record.query
-        if user_id is not None:
-            query = query.filter(Record.user_id == user_id)
-        if category_id is not None:
-            query = query.filter(Record.category_id == category_id)
+        if dto.user_id is not None:
+            query = query.filter(Record.user_id == dto.user_id)
+        if dto.category_id is not None:
+            query = query.filter(Record.category_id == dto.category_id)
 
         filtered = query.order_by(Record.id).all()
         return jsonify([r.to_dict() for r in filtered]), 200
